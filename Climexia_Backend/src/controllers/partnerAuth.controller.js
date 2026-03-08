@@ -1,97 +1,131 @@
+'use strict';
+const path = require('path');
 const Partner = require('../models/Partner');
-const { generateTokens, verifyRefresh, setRefreshCookie, clearRefreshCookie } = require('../utils/jwt');
-const { asyncHandler, AppError, sendSuccess, sendCreated } = require('../utils/response');
+const { generateTokens, verifyRefreshToken, setRefreshCookie, clearRefreshCookie } = require('../utils/jwt');
+const { sendSuccess, sendError } = require('../utils/response');
 
-// POST /api/partner/auth/register
-exports.register = asyncHandler(async (req, res) => {
-  const { firstName, lastName, phone, email, password, city, partnerType, skills, experienceYears } = req.body;
-  const exists = await Partner.findOne({ phone });
-  if (exists) throw new AppError('Account with this phone already exists.', 409);
+// POST /api/partner/register
+const register = async (req, res) => {
+  const { firstName, lastName, phone, password, email, partnerType } = req.body;
+  if (!firstName || !phone || !password) {
+    return sendError(res, 'firstName, phone and password are required', 400);
+  }
+
+  const existing = await Partner.findOne({ phone });
+  if (existing) return sendError(res, 'Phone number already registered', 400);
+
   const partner = await Partner.create({
-    firstName, lastName, phone, email, password, city, partnerType,
-    skills: skills || [], experienceYears: experienceYears || 0, registeredVia: 'app',
+    firstName, lastName, phone, password, email,
+    partnerType: partnerType || 'technician',
   });
-  sendCreated(res, {
-    partner: { _id: partner._id, firstName, lastName, phone, city, partnerType, approvalStatus: 'pending' },
-  }, 'Registration submitted. Our team will review and approve your account within 24-48 hours.');
-});
 
-// POST /api/partner/auth/login
-exports.login = asyncHandler(async (req, res) => {
+  return sendSuccess(res, {
+    partner: { _id: partner._id, firstName, phone, approvalStatus: partner.approvalStatus },
+  }, 'Registration submitted. Awaiting admin approval.', 201);
+};
+
+// POST /api/partner/login
+const login = async (req, res) => {
   const { phone, password } = req.body;
-  if (!phone || !password) throw new AppError('Phone and password required.', 400);
+  if (!phone || !password) return sendError(res, 'Phone and password are required', 400);
+
   const partner = await Partner.findOne({ phone }).select('+password');
-  if (!partner) throw new AppError('Invalid credentials.', 401);
-  const valid = await partner.comparePassword(password);
-  if (!valid) throw new AppError('Invalid credentials.', 401);
-  if (partner.approvalStatus === 'pending')  throw new AppError('Your account is pending approval.', 403);
-  if (partner.approvalStatus === 'rejected') throw new AppError(`Account rejected: ${partner.rejectionReason || 'Contact support'}`, 403);
-  if (partner.isBlocked)                     throw new AppError(`Account suspended: ${partner.blockedReason}`, 403);
-  partner.lastLoginAt = new Date();
+  if (!partner) return sendError(res, 'Invalid credentials', 401);
+
+  // ⚠️  FIX: Check approval status BEFORE password — clearer error message
+  if (partner.approvalStatus === 'pending') {
+    return sendError(res, 'Your account is pending admin approval. Please wait.', 403);
+  }
+  if (partner.approvalStatus === 'rejected') {
+    return sendError(res, `Your application was rejected: ${partner.rejectionReason || 'Contact support.'}`, 403);
+  }
+  if (!partner.isActive) {
+    return sendError(res, 'Account is blocked. Contact support.', 403);
+  }
+
+  const isMatch = await partner.comparePassword(password);
+  if (!isMatch) return sendError(res, 'Invalid credentials', 401);
+
+  partner.lastLogin = new Date();
   await partner.save({ validateBeforeSave: false });
-  const tokens = generateTokens({ id: partner._id, userType: 'partner', partnerType: partner.partnerType });
-  setRefreshCookie(res, tokens.refreshToken);
-  sendSuccess(res, {
+
+  const { accessToken, refreshToken } = generateTokens({ id: partner._id, userType: 'partner' });
+  setRefreshCookie(res, refreshToken);
+
+  return sendSuccess(res, {
+    accessToken,
     partner: {
-      _id: partner._id, firstName: partner.firstName, lastName: partner.lastName,
-      phone: partner.phone, city: partner.city, partnerType: partner.partnerType,
-      partnerLevel: partner.partnerLevel, avgRating: partner.avgRating,
-      walletBalance: partner.walletBalance, totalJobsDone: partner.totalJobsDone,
+      _id: partner._id,
+      firstName: partner.firstName,
+      lastName: partner.lastName,
+      phone: partner.phone,
+      partnerType: partner.partnerType,
+      isOnline: partner.isOnline,
     },
-    accessToken: tokens.accessToken,
   }, 'Login successful');
-});
+};
 
-// POST /api/partner/auth/logout
-exports.logout = asyncHandler(async (req, res) => {
+// POST /api/partner/logout
+const logout = (_req, res) => {
   clearRefreshCookie(res);
-  sendSuccess(res, {}, 'Logged out');
-});
+  return sendSuccess(res, {}, 'Logged out');
+};
 
-// POST /api/partner/auth/refresh
-exports.refreshToken = asyncHandler(async (req, res) => {
-  const token   = req.cookies?.refreshToken;
-  if (!token)   throw new AppError('No refresh token.', 401);
-  const decoded = verifyRefresh(token);
+// POST /api/partner/refresh
+const refresh = async (req, res) => {
+  const token = req.cookies?.clx_refresh;
+  if (!token) return sendError(res, 'Refresh token not found', 401);
+
+  let decoded;
+  try {
+    decoded = verifyRefreshToken(token);
+  } catch {
+    clearRefreshCookie(res);
+    return sendError(res, 'Invalid or expired refresh token', 401);
+  }
+
+  if (decoded.userType !== 'partner') return sendError(res, 'Invalid token type', 401);
+
   const partner = await Partner.findById(decoded.id);
-  if (!partner || !partner.isActive) throw new AppError('Partner not found.', 401);
-  const tokens  = generateTokens({ id: partner._id, userType: 'partner' });
-  setRefreshCookie(res, tokens.refreshToken);
-  sendSuccess(res, { accessToken: tokens.accessToken }, 'Token refreshed');
-});
+  if (!partner || !partner.isActive || partner.approvalStatus !== 'approved') {
+    clearRefreshCookie(res);
+    return sendError(res, 'Unauthorized', 401);
+  }
 
-// GET /api/partner/auth/me
-exports.getMe = asyncHandler(async (req, res) => {
-  const partner = await Partner.findById(req.partner._id).select('-bankDetails.accountNumber');
-  sendSuccess(res, { partner });
-});
+  const { accessToken, refreshToken: newRefresh } = generateTokens({ id: partner._id, userType: 'partner' });
+  setRefreshCookie(res, newRefresh);
 
-// PUT /api/partner/auth/profile
-exports.updateProfile = asyncHandler(async (req, res) => {
-  const allowed = ['firstName','lastName','email','city','skills','experienceYears','upiId','serviceAreas','serviceRadius'];
+  return sendSuccess(res, { accessToken }, 'Token refreshed');
+};
+
+// GET /api/partner/me
+const getMe = async (req, res) => {
   const partner = await Partner.findById(req.partner._id);
-  allowed.forEach(f => { if (req.body[f] !== undefined) partner[f] = req.body[f]; });
-  await partner.save();
-  sendSuccess(res, { partner }, 'Profile updated');
-});
+  return sendSuccess(res, { partner });
+};
 
-// PUT /api/partner/auth/toggle-online
-exports.toggleOnline = asyncHandler(async (req, res) => {
+// PUT /api/partner/toggle-online
+const toggleOnline = async (req, res) => {
   const partner = await Partner.findById(req.partner._id);
   partner.isOnline = !partner.isOnline;
   await partner.save({ validateBeforeSave: false });
-  sendSuccess(res, { isOnline: partner.isOnline }, `You are now ${partner.isOnline ? 'Online' : 'Offline'}`);
-});
+  return sendSuccess(res, { isOnline: partner.isOnline }, `You are now ${partner.isOnline ? 'online' : 'offline'}`);
+};
 
-// POST /api/partner/auth/upload-document
-exports.uploadDocument = asyncHandler(async (req, res) => {
-  if (!req.file) throw new AppError('No file uploaded.', 400);
-  const { docType } = req.body;
+// POST /api/partner/documents — upload KYC documents
+const uploadDocuments = async (req, res) => {
   const partner = await Partner.findById(req.partner._id);
-  const existing = partner.documents.find(d => d.docType === docType);
-  const docEntry = { docType, fileUrl: `/uploads/docs/${req.file.filename}`, status: 'pending' };
-  if (existing) { Object.assign(existing, docEntry); } else { partner.documents.push(docEntry); }
-  partner.kycStatus = 'submitted';
+  const files = req.files || [];
+
+  files.forEach((file) => {
+    const docType = req.body.docType || 'other';
+    partner.documents.push({
+      type: docType,
+      fileUrl: `/uploads/documents/${file.filename}`,
+    });
+  });
   await partner.save();
-  sendSuccess(res, { documents: partner.documents, kycStatus: partner.kycStatus }, 'Document uploaded');
-});
+  return sendSuccess(res, { documents: partner.documents }, 'Documents uploaded');
+};
+
+module.exports = { register, login, logout, refresh, getMe, toggleOnline, uploadDocuments };

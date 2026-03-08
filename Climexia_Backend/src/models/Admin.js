@@ -1,97 +1,77 @@
+'use strict';
 const mongoose = require('mongoose');
-const bcrypt   = require('bcryptjs');
-const { ROLES, ROLE_DEFAULT_PERMISSIONS } = require('../config/roles');
+const bcrypt = require('bcryptjs');
+const { ROLES, ADMIN_ROLES, ROLE_DEFAULT_PERMISSIONS } = require('../config/roles');
 
 const adminSchema = new mongoose.Schema(
   {
-    name: {
-      type: String, required: [true, 'Name required'],
-      trim: true, maxlength: [80, 'Name max 80 chars'],
-    },
+    name: { type: String, required: true, trim: true },
     email: {
-      type: String, required: [true, 'Email required'],
-      unique: true, lowercase: true, trim: true,
-      match: [/^\S+@\S+\.\S+$/, 'Invalid email'],
+      type: String,
+      required: true,
+      unique: true,
+      lowercase: true,
+      trim: true,
     },
-    phone: {
-      type: String, required: [true, 'Phone required'],
-      match: [/^[6-9]\d{9}$/, 'Invalid Indian mobile'],
-    },
-    password: {
-      type: String, required: [true, 'Password required'],
-      minlength: [8, 'Min 8 characters'], select: false,
-    },
-    avatar: { type: String, default: null },
-
+    phone: { type: String, trim: true },
+    password: { type: String, required: true, minlength: 8, select: false },
     role: {
       type: String,
-      enum: Object.values(ROLES),
+      enum: ADMIN_ROLES,
+      required: true,
       default: ROLES.VIEWER,
     },
-    isSuperAdmin: { type: Boolean, default: false },
-
-    useCustomPermissions: { type: Boolean, default: false },
-    customPermissions:    { type: [String], default: [] },
-
-    assignedCities:  [{ type: String }],
-    allowedModules:  [{ type: String }],
-
+    permissions: {
+      type: [String],
+      default: function () {
+        return ROLE_DEFAULT_PERMISSIONS[this.role] || [];
+      },
+    },
+    // City managers are scoped to specific cities
+    assignedCities: [{ type: mongoose.Schema.Types.ObjectId, ref: 'City' }],
     isActive: { type: Boolean, default: true },
-
-    createdBy:      { type: mongoose.Schema.Types.ObjectId, ref: 'Admin' },
-    lastModifiedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'Admin' },
-    adminNotes:     { type: String, maxlength: 500 },
-
-    resetPasswordToken:   { type: String, select: false },
-    resetPasswordExpires: { type: Date,   select: false },
-    lastLoginAt:      Date,
-    lastLoginIp:      String,
-    loginCount:       { type: Number, default: 0 },
-    failedLoginCount: { type: Number, default: 0, select: false },
-    lockUntil:        { type: Date,   select: false },
+    createdBy: { type: mongoose.Schema.Types.ObjectId, ref: 'Admin' },
+    // Brute-force protection
+    loginAttempts: { type: Number, default: 0 },
+    lockUntil: { type: Date },
+    // Password reset
+    resetPasswordToken: { type: String, select: false },
+    resetPasswordExpires: { type: Date, select: false },
+    lastLogin: { type: Date },
+    avatar: { type: String },
   },
-  { timestamps: true, toJSON: { virtuals: true }, toObject: { virtuals: true } }
+  { timestamps: true }
 );
 
-adminSchema.index({ email: 1 });
-adminSchema.index({ role: 1, isActive: 1 });
-
+// Hash password before save
 adminSchema.pre('save', async function (next) {
   if (!this.isModified('password')) return next();
   this.password = await bcrypt.hash(this.password, 12);
   next();
 });
 
-adminSchema.methods.comparePassword = async function (candidate) {
-  return bcrypt.compare(candidate, this.password);
+// Compare password
+adminSchema.methods.comparePassword = function (candidatePassword) {
+  return bcrypt.compare(candidatePassword, this.password);
 };
 
-adminSchema.virtual('permissions').get(function () {
-  if (this.isSuperAdmin) return require('../config/roles').PERMISSIONS;
-  if (this.useCustomPermissions) return this.customPermissions;
-  return ROLE_DEFAULT_PERMISSIONS[this.role] || [];
-});
-
-adminSchema.methods.can = function (permission) {
-  if (this.isSuperAdmin) return true;
-  const perms = this.useCustomPermissions
-    ? this.customPermissions
-    : ROLE_DEFAULT_PERMISSIONS[this.role] || [];
-  return perms.includes(permission);
+// Check if account is locked
+adminSchema.methods.isLocked = function () {
+  return this.lockUntil && this.lockUntil > Date.now();
 };
 
-adminSchema.methods.canAny = function (...permissionList) {
-  return permissionList.some((p) => this.can(p));
-};
-
-adminSchema.methods.toSafe = function () {
-  const obj = this.toObject({ virtuals: true });
-  delete obj.password;
-  delete obj.resetPasswordToken;
-  delete obj.resetPasswordExpires;
-  delete obj.failedLoginCount;
-  delete obj.lockUntil;
-  return obj;
+// Increment login attempts, lock if >= 5
+adminSchema.methods.incLoginAttempts = async function () {
+  // Unlock if lock has expired
+  if (this.lockUntil && this.lockUntil < Date.now()) {
+    return this.updateOne({ $set: { loginAttempts: 1 }, $unset: { lockUntil: 1 } });
+  }
+  const updates = { $inc: { loginAttempts: 1 } };
+  // Lock for 15 minutes after 5 failed attempts
+  if (this.loginAttempts + 1 >= 5 && !this.isLocked()) {
+    updates.$set = { lockUntil: Date.now() + 15 * 60 * 1000 };
+  }
+  return this.updateOne(updates);
 };
 
 module.exports = mongoose.model('Admin', adminSchema);

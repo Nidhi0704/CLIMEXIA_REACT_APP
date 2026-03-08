@@ -1,57 +1,66 @@
+'use strict';
 const nodemailer = require('nodemailer');
 
-let transporter;
-
-const getTransporter = () => {
-  if (!transporter) {
-    transporter = nodemailer.createTransport({
-      host:   process.env.SMTP_HOST,
-      port:   parseInt(process.env.SMTP_PORT) || 587,
-      secure: process.env.SMTP_PORT === '465',
-      auth:   { user: process.env.SMTP_USER, pass: process.env.SMTP_PASS },
-    });
+const createTransport = () => {
+  // If SMTP credentials are not configured, log to console (dev mode)
+  if (!process.env.SMTP_USER || !process.env.SMTP_PASS) {
+    return null;
   }
-  return transporter;
+  return nodemailer.createTransport({
+    host: process.env.SMTP_HOST,
+    port: parseInt(process.env.SMTP_PORT, 10),
+    secure: process.env.SMTP_PORT === '465',
+    auth: {
+      user: process.env.SMTP_USER,
+      pass: process.env.SMTP_PASS,
+    },
+  });
 };
 
-const sendMail = async ({ to, subject, html, text }) => {
-  if (!process.env.SMTP_USER) {
-    console.warn('[MAIL] SMTP not configured, skipping:', subject);
+const sendMail = async ({ to, subject, html }) => {
+  const transporter = createTransport();
+
+  const from = `"${process.env.FROM_NAME || 'Climexia'}" <${process.env.FROM_EMAIL || 'noreply@climexia.in'}>`;
+
+  if (!transporter) {
+    // Development: log email to console instead of sending
+    console.log('\n📧 [DEV EMAIL LOG]');
+    console.log(`   To      : ${to}`);
+    console.log(`   From    : ${from}`);
+    console.log(`   Subject : ${subject}`);
+    console.log(`   Body    : ${html}\n`);
     return;
   }
-  try {
-    await getTransporter().sendMail({
-      from: `"${process.env.FROM_NAME || 'Climexia'}" <${process.env.FROM_EMAIL}>`,
-      to, subject, html, text,
-    });
-    console.log(`[MAIL] Sent: ${subject} → ${to}`);
-  } catch (err) {
-    console.error(`[MAIL] Failed: ${err.message}`);
-  }
+
+  await transporter.sendMail({ from, to, subject, html });
 };
 
-const sendWelcomeEmail = (to, name) =>
+// ── Email templates ──────────────────────────────────────────────────────────
+
+const sendWelcomeEmail = (user) =>
   sendMail({
-    to, subject: 'Welcome to Climexia! 🎉',
-    html: `<h2>Hi ${name},</h2><p>Welcome to <b>Climexia</b> — India's smartest HVAC platform. Your account is active.</p>`,
+    to: user.email,
+    subject: 'Welcome to Climexia!',
+    html: `<p>Hi ${user.firstName}, welcome to Climexia — India's smart HVAC platform!</p>`,
   });
 
-const sendPasswordReset = (to, name, resetUrl) =>
+const sendPasswordResetEmail = (email, resetUrl) =>
   sendMail({
-    to, subject: 'Reset Your Climexia Password',
-    html: `<h2>Hi ${name},</h2><p>Click below to reset your password (valid 15 mins):</p><p><a href="${resetUrl}">${resetUrl}</a></p>`,
+    to: email,
+    subject: 'Reset your Climexia password',
+    html: `<p>Click <a href="${resetUrl}">here</a> to reset your password. Link expires in 1 hour.</p>`,
   });
 
-const sendBookingConfirmation = (to, name, booking) =>
+const sendBookingConfirmation = (user, booking) =>
   sendMail({
-    to, subject: `Booking Confirmed — ${booking.bookingId}`,
-    html: `<h2>Hi ${name},</h2><p>Your booking <b>${booking.bookingId}</b> is confirmed for ${booking.scheduledDate}. We'll assign a technician shortly.</p>`,
+    to: user.email,
+    subject: `Booking Confirmed — ${booking.bookingId}`,
+    html: `<p>Your booking <strong>${booking.bookingId}</strong> is confirmed. We'll see you on ${booking.scheduledDate}.</p>`,
   });
 
-const sendAdminCreated = (to, name, tempPassword) =>
-  sendMail({
-    to, subject: 'Your Climexia Admin Account is Ready',
-    html: `<h2>Hi ${name},</h2><p>Your admin account has been created. Login at <b>admin.climexia.in</b></p><p>Temp Password: <b>${tempPassword}</b><br>Please change it on first login.</p>`,
-  });
-
-module.exports = { sendMail, sendWelcomeEmail, sendPasswordReset, sendBookingConfirmation, sendAdminCreated };
+module.exports = {
+  sendMail,
+  sendWelcomeEmail,
+  sendPasswordResetEmail,
+  sendBookingConfirmation,
+};

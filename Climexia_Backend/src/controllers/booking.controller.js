@@ -1,203 +1,214 @@
+'use strict';
 const { Booking, Notification } = require('../models/index');
-const Partner = require('../models/Partner');
-const User    = require('../models/User');
-const { asyncHandler, AppError, sendSuccess, sendCreated, sendPaginated, parsePagination } = require('../utils/response');
-const { sendBookingConfirmation } = require('../utils/mailer');
+const { sendSuccess, sendError, sendPaginated } = require('../utils/response');
 
-// POST /api/bookings
-exports.createBooking = asyncHandler(async (req, res) => {
-  const { serviceId, scheduledDate, scheduledTimeSlot, address,
-          servicePrice, platformFee = 29, discountAmount = 0 } = req.body;
-  const gst   = Math.round((servicePrice + platformFee) * 0.18);
-  const total = servicePrice + platformFee + gst - discountAmount;
+// POST /api/bookings (customer)
+const createBooking = async (req, res) => {
+  const { service, acType, issue, scheduledDate, scheduledTimeSlot, address, amount } = req.body;
+  if (!service || !acType || !issue || !scheduledDate || !scheduledTimeSlot || !address || !amount) {
+    return sendError(res, 'All booking fields are required', 400);
+  }
+
   const booking = await Booking.create({
-    customer: req.user._id, service: serviceId,
-    scheduledDate: new Date(scheduledDate), scheduledTimeSlot, address,
-    servicePrice, platformFee, gstAmount: gst, discountAmount, totalAmount: total,
-    partnerEarning: Math.round(servicePrice * 0.85),
-    status: 'pending', source: req.body.source || 'web',
-    statusHistory: [{ status: 'pending', updatedBy: req.user._id.toString(), updatedByModel: 'User', note: 'Booking created' }],
+    customer: req.user._id,
+    service,
+    acType,
+    issue,
+    scheduledDate: new Date(scheduledDate),
+    scheduledTimeSlot,
+    address,
+    amount,
+    city: req.user.city,
   });
-  await User.findByIdAndUpdate(req.user._id, { $inc: { totalBookings: 1 } });
-  await Notification.create({
-    recipient: req.user._id, recipientModel: 'User',
-    title: 'Booking Confirmed! 🎉',
-    message: `Your booking ${booking.bookingId} is confirmed. We'll assign a technician shortly.`,
-    type: 'booking', data: { bookingId: booking._id },
-  });
-  const populated = await Booking.findById(booking._id)
-    .populate('service', 'name category price')
-    .populate('customer', 'firstName lastName phone');
-  await sendBookingConfirmation(req.user.email, req.user.fullName, booking);
-  sendCreated(res, { booking: populated }, 'Booking confirmed');
-});
 
-// GET /api/bookings/my
-exports.myBookings = asyncHandler(async (req, res) => {
-  const { status } = req.query;
-  const { page, limit, skip } = parsePagination(req.query);
+  await Notification.create({
+    recipient: req.user._id,
+    recipientType: 'user',
+    title: 'Booking Confirmed',
+    message: `Your booking ${booking.bookingId} has been confirmed.`,
+    type: 'booking',
+  });
+
+  return sendSuccess(res, { booking }, 'Booking created successfully', 201);
+};
+
+// GET /api/bookings/my (customer)
+const getMyBookings = async (req, res) => {
+  const { page = 1, limit = 10, status } = req.query;
   const filter = { customer: req.user._id };
   if (status) filter.status = status;
+
   const [data, total] = await Promise.all([
-    Booking.find(filter).populate('service','name category icon').sort({ createdAt: -1 }).skip(skip).limit(limit),
+    Booking.find(filter)
+      .populate('service', 'name serviceType basePrice')
+      .populate('partner', 'firstName lastName phone averageRating')
+      .skip((page - 1) * limit).limit(parseInt(limit))
+      .sort({ createdAt: -1 }),
     Booking.countDocuments(filter),
   ]);
-  sendPaginated(res, { data, total, page, limit });
-});
+  return sendPaginated(res, { data, total, page, limit });
+};
 
 // GET /api/bookings/:id
-exports.getBooking = asyncHandler(async (req, res) => {
+const getBooking = async (req, res) => {
   const booking = await Booking.findById(req.params.id)
-    .populate('service', 'name category price icon')
-    .populate('customer', 'firstName lastName phone email')
-    .populate('assignedPartner', 'firstName lastName phone avgRating partnerLevel');
-  if (!booking) throw new AppError('Booking not found.', 404);
-  if (req.user && booking.customer._id.toString() !== req.user._id.toString())
-    throw new AppError('Access denied.', 403);
-  if (req.partner && booking.assignedPartner?._id.toString() !== req.partner._id.toString())
-    throw new AppError('Access denied.', 403);
-  sendSuccess(res, { booking });
-});
+    .populate('service', 'name description serviceType')
+    .populate('partner', 'firstName lastName phone averageRating')
+    .populate('customer', 'firstName lastName phone');
 
-// PUT /api/bookings/:id/cancel
-exports.cancelBooking = asyncHandler(async (req, res) => {
-  const booking = await Booking.findById(req.params.id);
-  if (!booking) throw new AppError('Booking not found.', 404);
-  if (booking.customer.toString() !== req.user._id.toString()) throw new AppError('Access denied.', 403);
-  if (['completed','cancelled'].includes(booking.status))
-    throw new AppError(`Cannot cancel a ${booking.status} booking.`, 400);
-  booking.status             = 'cancelled';
-  booking.cancelledBy        = 'customer';
-  booking.cancellationReason = req.body.reason || 'Customer cancelled';
-  booking.cancelledAt        = new Date();
-  booking.statusHistory.push({ status: 'cancelled', updatedBy: req.user._id.toString(), updatedByModel: 'User', note: booking.cancellationReason });
-  await booking.save();
-  sendSuccess(res, { booking }, 'Booking cancelled');
-});
+  if (!booking) return sendError(res, 'Booking not found', 404);
 
-// GET /api/bookings/partner/jobs
-exports.partnerJobs = asyncHandler(async (req, res) => {
-  const { status } = req.query;
-  const { page, limit, skip } = parsePagination(req.query);
-  const filter = { assignedPartner: req.partner._id };
-  if (status) filter.status = status;
-  const [data, total] = await Promise.all([
-    Booking.find(filter)
-      .populate('service','name category icon price')
-      .populate('customer','firstName lastName phone')
-      .sort({ scheduledDate: 1 }).skip(skip).limit(limit),
-    Booking.countDocuments(filter),
-  ]);
-  sendPaginated(res, { data, total, page, limit });
-});
+  // Access control: customer, assigned partner, or admin
+  const isCustomer = req.user && booking.customer._id.toString() === req.user._id.toString();
+  const isPartner = req.partner && booking.partner && booking.partner._id.toString() === req.partner._id.toString();
+  const isAdmin = !!req.admin;
 
-// PUT /api/bookings/:id/accept
-exports.acceptJob = asyncHandler(async (req, res) => {
-  const booking = await Booking.findById(req.params.id);
-  if (!booking) throw new AppError('Booking not found.', 404);
-  if (booking.assignedPartner?.toString() !== req.partner._id.toString())
-    throw new AppError('This job is not assigned to you.', 403);
-  booking.status = 'partner_en_route';
-  booking.statusHistory.push({ status: 'partner_en_route', updatedBy: req.partner._id.toString(), updatedByModel: 'Partner', note: 'Partner accepted and en route' });
-  await booking.save();
-  sendSuccess(res, { booking }, 'Job accepted');
-});
-
-// PUT /api/bookings/:id/complete
-exports.completeJob = asyncHandler(async (req, res) => {
-  const booking = await Booking.findById(req.params.id);
-  if (!booking) throw new AppError('Booking not found.', 404);
-  if (booking.assignedPartner?.toString() !== req.partner._id.toString())
-    throw new AppError('Access denied.', 403);
-  booking.status = 'completed';
-  booking.serviceReport = {
-    workDone:    req.body.workDone,
-    partsUsed:   req.body.partsUsed || [],
-    nextServiceRecommendation: req.body.nextServiceRecommendation,
-    otpConfirmed: req.body.otpConfirmed || false,
-    completedAt: new Date(),
-  };
-  booking.statusHistory.push({ status: 'completed', updatedBy: req.partner._id.toString(), updatedByModel: 'Partner', note: 'Service completed' });
-  await booking.save();
-  await Partner.findByIdAndUpdate(req.partner._id, {
-    $inc: { totalJobsDone: 1, totalEarnings: booking.partnerEarning, walletBalance: booking.partnerEarning },
-  });
-  sendSuccess(res, { booking }, 'Job completed successfully');
-});
-
-// GET /api/admin/bookings
-exports.adminListBookings = asyncHandler(async (req, res) => {
-  const { status, partnerId, customerId, from, to, search } = req.query;
-  const { page, limit, skip } = parsePagination(req.query);
-  const filter = { ...(req.cityFilter || {}) };
-  if (status)     filter.status           = status;
-  if (partnerId)  filter.assignedPartner  = partnerId;
-  if (customerId) filter.customer         = customerId;
-  if (from || to) { filter.createdAt = {}; if (from) filter.createdAt.$gte = new Date(from); if (to) filter.createdAt.$lte = new Date(to); }
-  if (search) filter.bookingId = new RegExp(search, 'i');
-  const [data, total] = await Promise.all([
-    Booking.find(filter)
-      .populate('service','name category')
-      .populate('customer','firstName lastName phone city')
-      .populate('assignedPartner','firstName lastName phone')
-      .sort({ createdAt: -1 }).skip(skip).limit(limit),
-    Booking.countDocuments(filter),
-  ]);
-  sendPaginated(res, { data, total, page, limit });
-});
-
-// PUT /api/admin/bookings/:id/assign
-exports.assignPartner = asyncHandler(async (req, res) => {
-  const { partnerId } = req.body;
-  const [booking, partner] = await Promise.all([
-    Booking.findById(req.params.id),
-    Partner.findById(partnerId),
-  ]);
-  if (!booking) throw new AppError('Booking not found.', 404);
-  if (!partner) throw new AppError('Partner not found.', 404);
-  if (!partner.isActive) throw new AppError('Partner is not active.', 400);
-  booking.assignedPartner = partnerId;
-  booking.assignedBy      = req.admin._id;
-  booking.status          = 'assigned';
-  booking.statusHistory.push({ status: 'assigned', updatedBy: req.admin.name, updatedByModel: 'Admin', note: `Assigned to ${partner.fullName}` });
-  await booking.save();
-  await Notification.create({
-    recipient: partnerId, recipientModel: 'Partner',
-    title: 'New Job Assigned!',
-    message: `You've been assigned booking ${booking.bookingId}. Check the app for details.`,
-    type: 'booking', data: { bookingId: booking._id },
-  });
-  sendSuccess(res, { booking }, 'Partner assigned');
-});
-
-// PUT /api/admin/bookings/:id/status
-exports.updateBookingStatus = asyncHandler(async (req, res) => {
-  const { status, note } = req.body;
-  const booking = await Booking.findById(req.params.id);
-  if (!booking) throw new AppError('Booking not found.', 404);
-  booking.status = status;
-  booking.statusHistory.push({ status, updatedBy: req.admin.name, updatedByModel: 'Admin', note: note || `Status → ${status}` });
-  await booking.save();
-  sendSuccess(res, { booking }, 'Status updated');
-});
-
-// POST /api/bookings/:id/review
-exports.reviewBooking = asyncHandler(async (req, res) => {
-  const { rating, comment } = req.body;
-  const booking = await Booking.findById(req.params.id);
-  if (!booking) throw new AppError('Booking not found.', 404);
-  if (booking.customer.toString() !== req.user._id.toString()) throw new AppError('Access denied.', 403);
-  if (booking.status !== 'completed') throw new AppError('Can only review completed bookings.', 400);
-  booking.customerReview = { rating, comment, createdAt: new Date() };
-  await booking.save();
-  if (booking.assignedPartner) {
-    const partner = await Partner.findById(booking.assignedPartner);
-    if (partner) {
-      const newTotal = partner.totalReviews + 1;
-      partner.avgRating    = ((partner.avgRating * partner.totalReviews) + rating) / newTotal;
-      partner.totalReviews = newTotal;
-      await partner.save({ validateBeforeSave: false });
-    }
+  if (!isCustomer && !isPartner && !isAdmin) {
+    return sendError(res, 'Access denied', 403);
   }
-  sendSuccess(res, {}, 'Review submitted. Thank you!');
-});
+
+  return sendSuccess(res, { booking });
+};
+
+// PUT /api/bookings/:id/cancel (customer)
+const cancelBooking = async (req, res) => {
+  const booking = await Booking.findOne({ _id: req.params.id, customer: req.user._id });
+  if (!booking) return sendError(res, 'Booking not found', 404);
+  if (['completed', 'cancelled'].includes(booking.status)) {
+    return sendError(res, `Cannot cancel a ${booking.status} booking`, 400);
+  }
+
+  booking.status = 'cancelled';
+  booking.cancelledBy = 'customer';
+  booking.cancellationReason = req.body.reason || 'Cancelled by customer';
+  await booking.save();
+
+  return sendSuccess(res, { booking }, 'Booking cancelled');
+};
+
+// POST /api/bookings/:id/review (customer)
+const addReview = async (req, res) => {
+  const { rating, comment } = req.body;
+  if (!rating || rating < 1 || rating > 5) return sendError(res, 'Rating must be between 1 and 5', 400);
+
+  const booking = await Booking.findOne({ _id: req.params.id, customer: req.user._id });
+  if (!booking) return sendError(res, 'Booking not found', 404);
+  if (booking.status !== 'completed') return sendError(res, 'Can only review completed bookings', 400);
+  if (booking.review) return sendError(res, 'Review already submitted', 400);
+
+  booking.review = { rating, comment };
+  await booking.save();
+
+  return sendSuccess(res, { review: booking.review }, 'Review submitted');
+};
+
+// GET /api/bookings/partner/jobs (partner)
+const getPartnerJobs = async (req, res) => {
+  const { page = 1, limit = 10, status } = req.query;
+  const filter = { partner: req.partner._id };
+  if (status) filter.status = status;
+
+  const [data, total] = await Promise.all([
+    Booking.find(filter)
+      .populate('service', 'name serviceType')
+      .populate('customer', 'firstName lastName phone')
+      .skip((page - 1) * limit).limit(parseInt(limit))
+      .sort({ scheduledDate: 1 }),
+    Booking.countDocuments(filter),
+  ]);
+  return sendPaginated(res, { data, total, page, limit });
+};
+
+// PUT /api/bookings/:id/accept (partner)
+const acceptJob = async (req, res) => {
+  const booking = await Booking.findOne({ _id: req.params.id, partner: req.partner._id, status: 'assigned' });
+  if (!booking) return sendError(res, 'Booking not found or not assigned to you', 404);
+
+  booking.status = 'in_progress';
+  await booking.save();
+  return sendSuccess(res, { booking }, 'Job accepted');
+};
+
+// PUT /api/bookings/:id/complete (partner)
+const completeJob = async (req, res) => {
+  const booking = await Booking.findOne({ _id: req.params.id, partner: req.partner._id, status: 'in_progress' });
+  if (!booking) return sendError(res, 'Booking not found', 404);
+
+  booking.status = 'completed';
+  booking.serviceReport = req.body.serviceReport;
+  booking.completedAt = new Date();
+  await booking.save();
+
+  await Notification.create({
+    recipient: booking.customer,
+    recipientType: 'user',
+    title: 'Service Completed',
+    message: `Your booking ${booking.bookingId} has been completed. Please rate your experience.`,
+    type: 'booking',
+  });
+
+  return sendSuccess(res, { booking }, 'Job marked as completed');
+};
+
+// ── ADMIN BOOKING ROUTES ──────────────────────────────────────────────────────
+
+// GET /api/bookings/admin/all
+const adminListBookings = async (req, res) => {
+  const { page = 1, limit = 20, status, city, search } = req.query;
+  const filter = { ...req.cityFilter };
+  if (status) filter.status = status;
+  if (city) filter.city = city;
+  if (search) filter.bookingId = new RegExp(search, 'i');
+
+  const [data, total] = await Promise.all([
+    Booking.find(filter)
+      .populate('service', 'name')
+      .populate('customer', 'firstName lastName phone')
+      .populate('partner', 'firstName lastName phone')
+      .skip((page - 1) * limit).limit(parseInt(limit))
+      .sort({ createdAt: -1 }),
+    Booking.countDocuments(filter),
+  ]);
+  return sendPaginated(res, { data, total, page, limit });
+};
+
+// PUT /api/bookings/admin/:id/assign
+const assignBooking = async (req, res) => {
+  const { partnerId } = req.body;
+  if (!partnerId) return sendError(res, 'partnerId is required', 400);
+
+  const booking = await Booking.findByIdAndUpdate(
+    req.params.id,
+    { partner: partnerId, status: 'assigned' },
+    { new: true }
+  ).populate('partner', 'firstName lastName');
+
+  if (!booking) return sendError(res, 'Booking not found', 404);
+
+  await Notification.create({
+    recipient: partnerId,
+    recipientType: 'partner',
+    title: 'New Job Assigned',
+    message: `You have been assigned booking ${booking.bookingId}`,
+    type: 'booking',
+  });
+
+  return sendSuccess(res, { booking }, 'Partner assigned');
+};
+
+// PUT /api/bookings/admin/:id/status
+const updateBookingStatus = async (req, res) => {
+  const { status } = req.body;
+  const allowed = ['pending', 'assigned', 'in_progress', 'completed', 'cancelled'];
+  if (!allowed.includes(status)) return sendError(res, 'Invalid status', 400);
+
+  const booking = await Booking.findByIdAndUpdate(req.params.id, { status }, { new: true });
+  if (!booking) return sendError(res, 'Booking not found', 404);
+  return sendSuccess(res, { booking }, 'Status updated');
+};
+
+module.exports = {
+  createBooking, getMyBookings, getBooking, cancelBooking, addReview,
+  getPartnerJobs, acceptJob, completeJob,
+  adminListBookings, assignBooking, updateBookingStatus,
+};

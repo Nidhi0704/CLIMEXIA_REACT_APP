@@ -1,168 +1,143 @@
-const slugify = require('slugify');
+'use strict';
 const { Product, SparePart, Service } = require('../models/index');
-const { asyncHandler, AppError, sendSuccess, sendCreated, sendPaginated, parsePagination } = require('../utils/response');
+const { sendSuccess, sendError, sendPaginated } = require('../utils/response');
 
-const makeSlug = (name) => slugify(name, { lower: true, strict: true }) + '-' + Date.now().toString(36);
+// ── SERVICES ──────────────────────────────────────────────────────────────────
 
-// GET /api/products
-exports.getProducts = asyncHandler(async (req, res) => {
-  const { category, brand, minPrice, maxPrice, status = 'published',
-          search, isFeatured, tonnageMin, tonnageMax, sortBy, sortOrder } = req.query;
-  const { page, limit, skip } = parsePagination(req.query);
-  const filter = {};
-  if (req.admin) { if (status) filter.status = status; } else filter.status = 'published';
-  if (category)         filter.category  = category;
-  if (brand)            filter.brand     = new RegExp(brand, 'i');
+const listServices = async (req, res) => {
+  const { category, serviceType, isFeatured, page = 1, limit = 10, search } = req.query;
+  const filter = { isActive: true };
+  if (category) filter.category = category;
+  if (serviceType) filter.serviceType = serviceType;
   if (isFeatured === 'true') filter.isFeatured = true;
-  if (minPrice || maxPrice) filter.price = {};
-  if (minPrice) filter.price.$gte = +minPrice;
-  if (maxPrice) filter.price.$lte = +maxPrice;
-  if (tonnageMin || tonnageMax) filter.tonnage = {};
-  if (tonnageMin) filter.tonnage.$gte = +tonnageMin;
-  if (tonnageMax) filter.tonnage.$lte = +tonnageMax;
-  if (search) filter.$text = { $search: search };
-  const sortMap = { price: 'price', createdAt: 'createdAt', avgRating: 'avgRating', totalSold: 'totalSold' };
-  const sort = sortMap[sortBy] ? { [sortMap[sortBy]]: sortOrder === 'asc' ? 1 : -1 } : { createdAt: -1 };
+  if (search) filter.name = new RegExp(search, 'i');
+
   const [data, total] = await Promise.all([
-    Product.find(filter).sort(sort).skip(skip).limit(limit),
-    Product.countDocuments(filter),
-  ]);
-  sendPaginated(res, { data, total, page, limit });
-});
-
-// GET /api/products/:id
-exports.getProduct = asyncHandler(async (req, res) => {
-  const product = await Product.findOne({
-    $or: [
-      { _id: req.params.id.match(/^[0-9a-fA-F]{24}$/) ? req.params.id : null },
-      { slug: req.params.id },
-    ],
-  });
-  if (!product) throw new AppError('Product not found.', 404);
-  if (!req.admin) { product.views += 1; await product.save({ validateBeforeSave: false }); }
-  sendSuccess(res, { product });
-});
-
-// POST /api/admin/products
-exports.createProduct = asyncHandler(async (req, res) => {
-  req.body.slug      = makeSlug(req.body.name);
-  req.body.createdBy = req.admin._id;
-  const product = await Product.create(req.body);
-  sendCreated(res, { product }, 'Product created');
-});
-
-// PUT /api/admin/products/:id
-exports.updateProduct = asyncHandler(async (req, res) => {
-  req.body.updatedBy = req.admin._id;
-  const product = await Product.findByIdAndUpdate(req.params.id, req.body, { new: true, runValidators: true });
-  if (!product) throw new AppError('Product not found.', 404);
-  sendSuccess(res, { product }, 'Product updated');
-});
-
-// PUT /api/admin/products/:id/publish
-exports.publishProduct = asyncHandler(async (req, res) => {
-  const { status } = req.body;
-  const product = await Product.findByIdAndUpdate(req.params.id, { status, updatedBy: req.admin._id }, { new: true });
-  if (!product) throw new AppError('Product not found.', 404);
-  sendSuccess(res, { product }, `Product ${status}`);
-});
-
-// DELETE /api/admin/products/:id
-exports.deleteProduct = asyncHandler(async (req, res) => {
-  const product = await Product.findByIdAndDelete(req.params.id);
-  if (!product) throw new AppError('Product not found.', 404);
-  sendSuccess(res, {}, 'Product deleted');
-});
-
-// GET /api/parts
-exports.getParts = asyncHandler(async (req, res) => {
-  const { category, brand, search, status = 'active', minPrice, maxPrice } = req.query;
-  const { page, limit, skip } = parsePagination(req.query);
-  const filter = {};
-  if (!req.admin) filter.status = 'active'; else if (status) filter.status = status;
-  if (category)           filter.category = category;
-  if (brand)              filter.brand    = new RegExp(brand, 'i');
-  if (minPrice || maxPrice) filter.price  = {};
-  if (minPrice) filter.price.$gte = +minPrice;
-  if (maxPrice) filter.price.$lte = +maxPrice;
-  if (search)   filter.$text = { $search: search };
-  const [data, total] = await Promise.all([
-    SparePart.find(filter).sort({ createdAt: -1 }).skip(skip).limit(limit),
-    SparePart.countDocuments(filter),
-  ]);
-  sendPaginated(res, { data, total, page, limit });
-});
-
-// GET /api/parts/:id
-exports.getPart = asyncHandler(async (req, res) => {
-  const part = await SparePart.findById(req.params.id);
-  if (!part) throw new AppError('Spare part not found.', 404);
-  sendSuccess(res, { part });
-});
-
-// POST /api/admin/parts
-exports.createPart = asyncHandler(async (req, res) => {
-  req.body.slug      = makeSlug(req.body.name);
-  req.body.createdBy = req.admin._id;
-  const part = await SparePart.create(req.body);
-  sendCreated(res, { part }, 'Spare part created');
-});
-
-// PUT /api/admin/parts/:id
-exports.updatePart = asyncHandler(async (req, res) => {
-  const part = await SparePart.findByIdAndUpdate(req.params.id, req.body, { new: true, runValidators: true });
-  if (!part) throw new AppError('Spare part not found.', 404);
-  sendSuccess(res, { part }, 'Spare part updated');
-});
-
-// DELETE /api/admin/parts/:id
-exports.deletePart = asyncHandler(async (req, res) => {
-  const part = await SparePart.findByIdAndDelete(req.params.id);
-  if (!part) throw new AppError('Spare part not found.', 404);
-  sendSuccess(res, {}, 'Spare part deleted');
-});
-
-// GET /api/services
-exports.getServices = asyncHandler(async (req, res) => {
-  const { category, isFeatured, search } = req.query;
-  const { page, limit, skip } = parsePagination(req.query);
-  const filter = {};
-  if (!req.admin) filter.isActive = true;
-  if (category)         filter.category  = category;
-  if (isFeatured === 'true') filter.isFeatured = true;
-  if (search)           filter.$text = { $search: search };
-  const [data, total] = await Promise.all([
-    Service.find(filter).sort({ isFeatured: -1, createdAt: -1 }).skip(skip).limit(limit),
+    Service.find(filter).skip((page - 1) * limit).limit(parseInt(limit)).sort({ isFeatured: -1, createdAt: -1 }),
     Service.countDocuments(filter),
   ]);
-  sendPaginated(res, { data, total, page, limit });
-});
+  return sendPaginated(res, { data, total, page, limit });
+};
 
-// GET /api/services/:id
-exports.getService = asyncHandler(async (req, res) => {
-  const svc = await Service.findById(req.params.id);
-  if (!svc) throw new AppError('Service not found.', 404);
-  sendSuccess(res, { service: svc });
-});
+const getService = async (req, res) => {
+  const service = await Service.findById(req.params.id);
+  if (!service || !service.isActive) return sendError(res, 'Service not found', 404);
+  return sendSuccess(res, { service });
+};
 
-// POST /api/admin/services
-exports.createService = asyncHandler(async (req, res) => {
-  req.body.slug      = makeSlug(req.body.name);
-  req.body.createdBy = req.admin._id;
-  const svc = await Service.create(req.body);
-  sendCreated(res, { service: svc }, 'Service created');
-});
+const createService = async (req, res) => {
+  const image = req.file ? `/uploads/services/${req.file.filename}` : undefined;
+  const service = await Service.create({ ...req.body, image });
+  return sendSuccess(res, { service }, 'Service created', 201);
+};
 
-// PUT /api/admin/services/:id
-exports.updateService = asyncHandler(async (req, res) => {
-  const svc = await Service.findByIdAndUpdate(req.params.id, req.body, { new: true, runValidators: true });
-  if (!svc) throw new AppError('Service not found.', 404);
-  sendSuccess(res, { service: svc }, 'Service updated');
-});
+const updateService = async (req, res) => {
+  const updates = { ...req.body };
+  if (req.file) updates.image = `/uploads/services/${req.file.filename}`;
+  const service = await Service.findByIdAndUpdate(req.params.id, updates, { new: true, runValidators: true });
+  if (!service) return sendError(res, 'Service not found', 404);
+  return sendSuccess(res, { service }, 'Service updated');
+};
 
-// DELETE /api/admin/services/:id
-exports.deleteService = asyncHandler(async (req, res) => {
-  const svc = await Service.findByIdAndDelete(req.params.id);
-  if (!svc) throw new AppError('Service not found.', 404);
-  sendSuccess(res, {}, 'Service deleted');
-});
+const deleteService = async (req, res) => {
+  const service = await Service.findByIdAndUpdate(req.params.id, { isActive: false }, { new: true });
+  if (!service) return sendError(res, 'Service not found', 404);
+  return sendSuccess(res, {}, 'Service deactivated');
+};
+
+// ── PRODUCTS ──────────────────────────────────────────────────────────────────
+
+const listProducts = async (req, res) => {
+  const { category, brand, isFeatured, minPrice, maxPrice, page = 1, limit = 10, search } = req.query;
+  const filter = { isActive: true };
+  if (category) filter.category = category;
+  if (brand) filter.brand = new RegExp(brand, 'i');
+  if (isFeatured === 'true') filter.isFeatured = true;
+  if (minPrice || maxPrice) {
+    filter.price = {};
+    if (minPrice) filter.price.$gte = parseFloat(minPrice);
+    if (maxPrice) filter.price.$lte = parseFloat(maxPrice);
+  }
+  if (search) filter.name = new RegExp(search, 'i');
+
+  const [data, total] = await Promise.all([
+    Product.find(filter).skip((page - 1) * limit).limit(parseInt(limit)).sort({ isFeatured: -1 }),
+    Product.countDocuments(filter),
+  ]);
+  return sendPaginated(res, { data, total, page, limit });
+};
+
+const getProduct = async (req, res) => {
+  const product = await Product.findById(req.params.id);
+  if (!product || !product.isActive) return sendError(res, 'Product not found', 404);
+  return sendSuccess(res, { product });
+};
+
+const createProduct = async (req, res) => {
+  const images = req.files ? req.files.map((f) => `/uploads/products/${f.filename}`) : [];
+  const product = await Product.create({ ...req.body, images });
+  return sendSuccess(res, { product }, 'Product created', 201);
+};
+
+const updateProduct = async (req, res) => {
+  const updates = { ...req.body };
+  if (req.files?.length) updates.images = req.files.map((f) => `/uploads/products/${f.filename}`);
+  const product = await Product.findByIdAndUpdate(req.params.id, updates, { new: true, runValidators: true });
+  if (!product) return sendError(res, 'Product not found', 404);
+  return sendSuccess(res, { product }, 'Product updated');
+};
+
+const deleteProduct = async (req, res) => {
+  const product = await Product.findByIdAndUpdate(req.params.id, { isActive: false }, { new: true });
+  if (!product) return sendError(res, 'Product not found', 404);
+  return sendSuccess(res, {}, 'Product deactivated');
+};
+
+// ── SPARE PARTS ───────────────────────────────────────────────────────────────
+
+const listParts = async (req, res) => {
+  const { category, search, isFeatured, page = 1, limit = 10 } = req.query;
+  const filter = { isActive: true };
+  if (category) filter.category = category;
+  if (isFeatured === 'true') filter.isFeatured = true;
+  if (search) filter.$or = [
+    { name: new RegExp(search, 'i') },
+    { compatibleBrands: new RegExp(search, 'i') },
+  ];
+
+  const [data, total] = await Promise.all([
+    SparePart.find(filter).skip((page - 1) * limit).limit(parseInt(limit)),
+    SparePart.countDocuments(filter),
+  ]);
+  return sendPaginated(res, { data, total, page, limit });
+};
+
+const getPart = async (req, res) => {
+  const part = await SparePart.findById(req.params.id);
+  if (!part || !part.isActive) return sendError(res, 'Spare part not found', 404);
+  return sendSuccess(res, { part });
+};
+
+const createPart = async (req, res) => {
+  const images = req.files ? req.files.map((f) => `/uploads/products/${f.filename}`) : [];
+  const part = await SparePart.create({ ...req.body, images });
+  return sendSuccess(res, { part }, 'Spare part created', 201);
+};
+
+const updatePart = async (req, res) => {
+  const part = await SparePart.findByIdAndUpdate(req.params.id, req.body, { new: true, runValidators: true });
+  if (!part) return sendError(res, 'Spare part not found', 404);
+  return sendSuccess(res, { part }, 'Spare part updated');
+};
+
+const deletePart = async (req, res) => {
+  const part = await SparePart.findByIdAndUpdate(req.params.id, { isActive: false }, { new: true });
+  if (!part) return sendError(res, 'Spare part not found', 404);
+  return sendSuccess(res, {}, 'Spare part deactivated');
+};
+
+module.exports = {
+  listServices, getService, createService, updateService, deleteService,
+  listProducts, getProduct, createProduct, updateProduct, deleteProduct,
+  listParts, getPart, createPart, updatePart, deletePart,
+};
