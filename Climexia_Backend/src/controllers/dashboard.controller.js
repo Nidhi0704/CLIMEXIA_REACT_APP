@@ -1,94 +1,108 @@
-const { Booking, AMC, Order, AuditLog, Ticket } = require('../models/index');
-const User    = require('../models/User');
+'use strict';
+const { Booking, AMC, Order, AuditLog } = require('../models/index');
+const User = require('../models/User');
 const Partner = require('../models/Partner');
-const { asyncHandler, sendSuccess } = require('../utils/response');
+const { sendSuccess } = require('../utils/response');
 
 // GET /api/admin/dashboard
-exports.getDashboard = asyncHandler(async (req, res) => {
-  const now        = new Date();
-  const startMonth = new Date(now.getFullYear(), now.getMonth(), 1);
-  const startToday = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+const getDashboard = async (req, res) => {
   const cityFilter = req.cityFilter || {};
 
   const [
-    totalUsers, newUsersMonth,
-    totalPartners, activePartners,
-    totalBookings, bookingsToday, bookingsMonth,
-    pendingBookings, completedBookings,
-    totalAMC, activeAMC, expiringAMC,
-    totalOrders, revenueMonth,
-    openTickets,
+    totalBookings,
+    pendingBookings,
+    completedBookings,
+    totalUsers,
+    activePartners,
+    pendingPartners,
+    totalAMC,
+    activeAMC,
+    totalOrders,
   ] = await Promise.all([
-    User.countDocuments({ isActive: true }),
-    User.countDocuments({ createdAt: { $gte: startMonth } }),
-    Partner.countDocuments({ isActive: true }),
-    Partner.countDocuments({ isActive: true, isOnline: true }),
     Booking.countDocuments(cityFilter),
-    Booking.countDocuments({ ...cityFilter, createdAt: { $gte: startToday } }),
-    Booking.countDocuments({ ...cityFilter, createdAt: { $gte: startMonth } }),
     Booking.countDocuments({ ...cityFilter, status: 'pending' }),
     Booking.countDocuments({ ...cityFilter, status: 'completed' }),
-    AMC.countDocuments(),
-    AMC.countDocuments({ status: 'active' }),
-    AMC.countDocuments({ status: 'active', endDate: { $lte: new Date(Date.now() + 30 * 86400000) } }),
-    Order.countDocuments(),
-    Order.aggregate([{ $match: { createdAt: { $gte: startMonth }, paymentStatus: 'paid' } }, { $group: { _id: null, total: { $sum: '$totalAmount' } } }]),
-    Ticket.countDocuments({ status: { $in: ['open','in_progress'] } }),
+    User.countDocuments({ isActive: true }),
+    Partner.countDocuments({ ...cityFilter, isActive: true, approvalStatus: 'approved' }),
+    Partner.countDocuments({ approvalStatus: 'pending' }),
+    AMC.countDocuments(cityFilter),
+    AMC.countDocuments({ ...cityFilter, status: 'active' }),
+    Order.countDocuments(cityFilter),
   ]);
 
-  const last7 = [];
-  for (let i = 6; i >= 0; i--) {
-    const d = new Date(); d.setDate(d.getDate() - i);
-    const from = new Date(d.getFullYear(), d.getMonth(), d.getDate());
-    const to   = new Date(from); to.setDate(to.getDate() + 1);
-    const [bkCount, bkRev] = await Promise.all([
-      Booking.countDocuments({ createdAt: { $gte: from, $lt: to }, status: 'completed' }),
-      Booking.aggregate([{ $match: { createdAt: { $gte: from, $lt: to }, paymentStatus: 'paid' } }, { $group: { _id: null, total: { $sum: '$totalAmount' } } }]),
-    ]);
-    last7.push({ date: from.toISOString().split('T')[0], bookings: bkCount, revenue: bkRev[0]?.total || 0 });
-  }
+  // Revenue: sum of completed bookings
+  const revenueResult = await Booking.aggregate([
+    { $match: { ...cityFilter, status: 'completed' } },
+    { $group: { _id: null, total: { $sum: '$amount' } } },
+  ]);
+  const totalRevenue = revenueResult[0]?.total || 0;
 
-  const pendingPartners = await Partner.countDocuments({ approvalStatus: 'pending' });
-
-  sendSuccess(res, {
-    overview: {
-      users:    { total: totalUsers, newThisMonth: newUsersMonth },
-      partners: { total: totalPartners, online: activePartners, pendingApproval: pendingPartners },
-      bookings: { total: totalBookings, today: bookingsToday, thisMonth: bookingsMonth, pending: pendingBookings, completed: completedBookings },
-      amc:      { total: totalAMC, active: activeAMC, expiringSoon: expiringAMC },
-      orders:   { total: totalOrders },
-      finance:  { revenueThisMonth: revenueMonth[0]?.total || 0 },
-      support:  { openTickets },
+  return sendSuccess(res, {
+    stats: {
+      bookings: { total: totalBookings, pending: pendingBookings, completed: completedBookings },
+      users: { total: totalUsers },
+      partners: { active: activePartners, pending: pendingPartners },
+      amc: { total: totalAMC, active: activeAMC },
+      orders: { total: totalOrders },
+      revenue: { total: totalRevenue },
     },
-    charts: { last7Days: last7 },
-    generatedAt: new Date(),
   });
-});
+};
 
 // GET /api/admin/dashboard/recent
-exports.getRecentActivity = asyncHandler(async (req, res) => {
-  const [recentBookings, recentOrders, recentAMC, recentLogs] = await Promise.all([
-    Booking.find({}).populate('customer','firstName lastName phone').populate('service','name').sort({ createdAt: -1 }).limit(10),
-    Order.find({}).populate('customer','firstName lastName').sort({ createdAt: -1 }).limit(5),
-    AMC.find({}).populate('customer','firstName lastName phone').sort({ createdAt: -1 }).limit(5),
-    AuditLog.find({}).sort({ createdAt: -1 }).limit(20),
+const getRecentActivity = async (req, res) => {
+  const cityFilter = req.cityFilter || {};
+
+  const [recentBookings, recentUsers, recentPartners] = await Promise.all([
+    Booking.find(cityFilter)
+      .populate('customer', 'firstName lastName phone')
+      .populate('service', 'name')
+      .sort({ createdAt: -1 }).limit(5),
+    User.find().sort({ createdAt: -1 }).limit(5).select('firstName lastName phone city createdAt'),
+    Partner.find({ approvalStatus: 'pending' }).sort({ createdAt: -1 }).limit(5).select('firstName lastName phone partnerType createdAt'),
   ]);
-  sendSuccess(res, { recentBookings, recentOrders, recentAMC, recentLogs });
-});
+
+  return sendSuccess(res, { recentBookings, recentUsers, recentPartners });
+};
 
 // GET /api/admin/dashboard/stats/bookings
-exports.bookingStats = asyncHandler(async (req, res) => {
-  const months = [];
-  for (let i = 5; i >= 0; i--) {
-    const d = new Date(); d.setMonth(d.getMonth() - i);
-    const from = new Date(d.getFullYear(), d.getMonth(), 1);
-    const to   = new Date(d.getFullYear(), d.getMonth() + 1, 0);
-    const [total, completed, revenue] = await Promise.all([
-      Booking.countDocuments({ createdAt: { $gte: from, $lte: to } }),
-      Booking.countDocuments({ createdAt: { $gte: from, $lte: to }, status: 'completed' }),
-      Booking.aggregate([{ $match: { createdAt: { $gte: from, $lte: to }, paymentStatus: 'paid' } }, { $group: { _id: null, total: { $sum: '$totalAmount' } } }]),
-    ]);
-    months.push({ month: from.toLocaleString('default',{ month:'short', year:'numeric' }), total, completed, revenue: revenue[0]?.total || 0 });
-  }
-  sendSuccess(res, { months });
-});
+const getBookingStats = async (req, res) => {
+  const cityFilter = req.cityFilter || {};
+
+  // Bookings per month for the last 12 months
+  const twelveMonthsAgo = new Date();
+  twelveMonthsAgo.setMonth(twelveMonthsAgo.getMonth() - 11);
+
+  const monthlyStats = await Booking.aggregate([
+    { $match: { ...cityFilter, createdAt: { $gte: twelveMonthsAgo } } },
+    {
+      $group: {
+        _id: { year: { $year: '$createdAt' }, month: { $month: '$createdAt' } },
+        count: { $sum: 1 },
+        revenue: { $sum: { $cond: [{ $eq: ['$status', 'completed'] }, '$amount', 0] } },
+      },
+    },
+    { $sort: { '_id.year': 1, '_id.month': 1 } },
+  ]);
+
+  return sendSuccess(res, { monthlyStats });
+};
+
+// GET /api/admin/audit
+const getAuditLogs = async (req, res) => {
+  const { page = 1, limit = 50, admin: adminId } = req.query;
+  const filter = {};
+  if (adminId) filter.admin = adminId;
+
+  const [data, total] = await Promise.all([
+    AuditLog.find(filter)
+      .populate('admin', 'name email role')
+      .skip((page - 1) * limit).limit(parseInt(limit))
+      .sort({ createdAt: -1 }),
+    AuditLog.countDocuments(filter),
+  ]);
+
+  return sendSuccess(res, { data, total });
+};
+
+module.exports = { getDashboard, getRecentActivity, getBookingStats, getAuditLogs };

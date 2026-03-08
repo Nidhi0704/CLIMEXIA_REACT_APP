@@ -1,218 +1,269 @@
-const multer       = require('multer');
-const path         = require('path');
-const { v4: uuid } = require('uuid');
-const { verifyAccess }          = require('../utils/jwt');
-const { AppError, sendError }   = require('../utils/response');
-const { validationResult }      = require('express-validator');
-const Admin   = require('../models/Admin');
-const User    = require('../models/User');
+'use strict';
+const jwt = require('jsonwebtoken');
+const multer = require('multer');
+const path = require('path');
+const fs = require('fs');
+const rateLimit = require('express-rate-limit');
+
+const { verifyAccessToken } = require('../utils/jwt');
+const { sendError } = require('../utils/response');
+const { ROLES, ADMIN_ROLES, PERMISSIONS } = require('../config/roles');
+const Admin = require('../models/Admin');
+const User = require('../models/User');
 const Partner = require('../models/Partner');
 const { AuditLog } = require('../models/index');
 
-// ── Token Extractor ───────────────────────────────────────────────────────────
+// ── Rate Limiters ─────────────────────────────────────────────────────────────
+const authRateLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000, // 15 minutes
+  max: parseInt(process.env.AUTH_RATE_LIMIT_MAX, 10) || 10,
+  message: { success: false, message: 'Too many login attempts. Try again after 15 minutes.' },
+  standardHeaders: true,
+  legacyHeaders: false,
+});
+
+const generalRateLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 200,
+  standardHeaders: true,
+  legacyHeaders: false,
+});
+
+// ── Extract token from header ─────────────────────────────────────────────────
 const extractToken = (req) => {
-  if (req.headers.authorization?.startsWith('Bearer '))
-    return req.headers.authorization.slice(7);
-  return req.cookies?.accessToken || null;
-};
-
-// ── Admin Auth ────────────────────────────────────────────────────────────────
-const adminAuth = async (req, res, next) => {
-  try {
-    const token = extractToken(req);
-    if (!token) return next(new AppError('Authentication required. Please login.', 401));
-    const decoded = verifyAccess(token);
-    if (decoded.userType !== 'admin') return next(new AppError('Invalid token type.', 401));
-    const admin = await Admin.findById(decoded.id).select('+customPermissions +useCustomPermissions');
-    if (!admin)          return next(new AppError('Admin account not found.', 401));
-    if (!admin.isActive) return next(new AppError('Your account is deactivated.', 403));
-    req.admin    = admin;
-    req.userType = 'admin';
-    next();
-  } catch (err) {
-    if (err.name === 'JsonWebTokenError') return next(new AppError('Invalid token.', 401));
-    if (err.name === 'TokenExpiredError') return next(new AppError('Token expired. Please login again.', 401));
-    next(err);
+  const authHeader = req.headers.authorization;
+  if (authHeader && authHeader.startsWith('Bearer ')) {
+    return authHeader.slice(7);
   }
+  return null;
 };
 
-// ── Customer Auth ─────────────────────────────────────────────────────────────
-const customerAuth = async (req, res, next) => {
+// ── Customer auth middleware ──────────────────────────────────────────────────
+const requireCustomer = async (req, res, next) => {
   try {
     const token = extractToken(req);
-    if (!token) return next(new AppError('Please login to continue.', 401));
-    const decoded = verifyAccess(token);
-    if (decoded.userType !== 'customer') return next(new AppError('Invalid token type.', 401));
+    if (!token) return sendError(res, 'Authentication required', 401);
+
+    const decoded = verifyAccessToken(token);
+    if (decoded.userType !== 'customer') {
+      return sendError(res, 'Access denied: customer token required', 403);
+    }
+
     const user = await User.findById(decoded.id);
-    if (!user)          return next(new AppError('Account not found.', 401));
-    if (!user.isActive) return next(new AppError('Account deactivated.', 403));
-    if (user.isBlocked) return next(new AppError('Account blocked. Contact support.', 403));
-    req.user     = user;
+    if (!user) return sendError(res, 'User not found', 401);
+    if (!user.isActive) return sendError(res, 'Account is blocked', 403);
+
+    req.user = user;
     req.userType = 'customer';
     next();
   } catch (err) {
-    if (err.name === 'JsonWebTokenError') return next(new AppError('Invalid token.', 401));
-    if (err.name === 'TokenExpiredError') return next(new AppError('Session expired.', 401));
+    if (err.name === 'TokenExpiredError') return sendError(res, 'Token expired', 401);
+    if (err.name === 'JsonWebTokenError') return sendError(res, 'Invalid token', 401);
     next(err);
   }
 };
 
-// ── Partner Auth ──────────────────────────────────────────────────────────────
-const partnerAuth = async (req, res, next) => {
+// ── Partner auth middleware ───────────────────────────────────────────────────
+const requirePartner = async (req, res, next) => {
   try {
     const token = extractToken(req);
-    if (!token) return next(new AppError('Please login to continue.', 401));
-    const decoded = verifyAccess(token);
-    if (decoded.userType !== 'partner') return next(new AppError('Invalid token type.', 401));
+    if (!token) return sendError(res, 'Authentication required', 401);
+
+    const decoded = verifyAccessToken(token);
+    if (decoded.userType !== 'partner') {
+      return sendError(res, 'Access denied: partner token required', 403);
+    }
+
     const partner = await Partner.findById(decoded.id);
-    if (!partner)          return next(new AppError('Account not found.', 401));
-    if (!partner.isActive) return next(new AppError('Account not active. Approval pending.', 403));
-    if (partner.isBlocked) return next(new AppError('Account suspended.', 403));
-    req.partner  = partner;
+    if (!partner) return sendError(res, 'Partner not found', 401);
+    if (partner.approvalStatus !== 'approved') {
+      return sendError(res, 'Account pending approval', 403);
+    }
+    if (!partner.isActive) return sendError(res, 'Account is blocked', 403);
+
+    req.partner = partner;
     req.userType = 'partner';
     next();
   } catch (err) {
-    if (err.name === 'JsonWebTokenError') return next(new AppError('Invalid token.', 401));
-    if (err.name === 'TokenExpiredError') return next(new AppError('Session expired.', 401));
+    if (err.name === 'TokenExpiredError') return sendError(res, 'Token expired', 401);
+    if (err.name === 'JsonWebTokenError') return sendError(res, 'Invalid token', 401);
     next(err);
   }
 };
 
-// ── Permission Guard ──────────────────────────────────────────────────────────
-const authorize = (...required) => (req, res, next) => {
-  if (!req.admin) return next(new AppError('Admin authentication required.', 401));
-  if (req.admin.isSuperAdmin) return next();
-  const hasAny = required.some((p) => req.admin.can(p));
-  if (!hasAny)
-    return next(new AppError(`Access denied. Required: ${required.join(' OR ')}`, 403));
-  next();
-};
-
-// ── Role Guard ────────────────────────────────────────────────────────────────
-const requireRole = (...roles) => (req, res, next) => {
-  if (!req.admin) return next(new AppError('Admin auth required.', 401));
-  if (req.admin.isSuperAdmin) return next();
-  if (!roles.includes(req.admin.role))
-    return next(new AppError(`Role '${req.admin.role}' cannot perform this action.`, 403));
-  next();
-};
-
-// ── Super Admin Only ──────────────────────────────────────────────────────────
-const superAdminOnly = (req, res, next) => {
-  if (!req.admin?.isSuperAdmin)
-    return next(new AppError('Super Admin access required.', 403));
-  next();
-};
-
-// ── City Scope Guard ──────────────────────────────────────────────────────────
-const cityScope = (cityField = 'address.city') => (req, res, next) => {
-  if (!req.admin) return next(new AppError('Admin auth required.', 401));
-  if (req.admin.isSuperAdmin || req.admin.role !== 'city_manager') return next();
-  const cities = req.admin.assignedCities || [];
-  if (!cities.length) return next(new AppError('No cities assigned to your account.', 403));
-  req.cityFilter = { [cityField]: { $in: cities } };
-  next();
-};
-
-// ── Audit Log Middleware ──────────────────────────────────────────────────────
-const auditLog = (action) => async (req, res, next) => {
-  const _json = res.json.bind(res);
-  res.json = async (body) => {
-    if (req.admin && body?.success !== false) {
-      try {
-        await AuditLog.create({
-          action,
-          actorId:     req.admin._id,
-          actorModel:  'Admin',
-          actorName:   req.admin.name,
-          actorRole:   req.admin.role,
-          targetId:    req.params?.id || body?.data?._id,
-          description: `${req.admin.name} → ${action}`,
-          ipAddress:   req.ip,
-          userAgent:   req.get('User-Agent'),
-          status:      'success',
-        });
-      } catch (_) { /* non-blocking */ }
-    }
-    return _json(body);
-  };
-  next();
-};
-
-// ── Optional Auth ─────────────────────────────────────────────────────────────
-const optionalAuth = async (req, res, next) => {
-  const token = extractToken(req);
-  if (!token) return next();
+// ── Admin auth middleware ─────────────────────────────────────────────────────
+const requireAdmin = async (req, res, next) => {
   try {
-    const d = verifyAccess(token);
-    if (d.userType === 'customer')     req.user    = await User.findById(d.id);
-    else if (d.userType === 'partner') req.partner = await Partner.findById(d.id);
-    else if (d.userType === 'admin')   req.admin   = await Admin.findById(d.id).select('+customPermissions');
-  } catch (_) { /* ignore */ }
-  next();
+    const token = extractToken(req);
+    if (!token) return sendError(res, 'Authentication required', 401);
+
+    const decoded = verifyAccessToken(token);
+    if (decoded.userType !== 'admin') {
+      return sendError(res, 'Access denied: admin token required', 403);
+    }
+
+    const admin = await Admin.findById(decoded.id);
+    if (!admin) return sendError(res, 'Admin not found', 401);
+    if (!admin.isActive) return sendError(res, 'Account is deactivated', 403);
+    if (admin.isLocked()) return sendError(res, 'Account is temporarily locked', 423);
+
+    req.admin = admin;
+    req.userType = 'admin';
+    next();
+  } catch (err) {
+    if (err.name === 'TokenExpiredError') return sendError(res, 'Token expired', 401);
+    if (err.name === 'JsonWebTokenError') return sendError(res, 'Invalid token', 401);
+    next(err);
+  }
 };
 
-// ── Validate Request (express-validator) ──────────────────────────────────────
-const validateRequest = (req, res, next) => {
-  const errors = validationResult(req);
-  if (!errors.isEmpty()) {
-    return sendError(res, 'Validation failed', 400,
-      errors.array().map((e) => `${e.path}: ${e.msg}`)
-    );
+// ── Require specific role ─────────────────────────────────────────────────────
+const requireRole = (...roles) => (req, res, next) => {
+  if (!req.admin) return sendError(res, 'Authentication required', 401);
+  if (!roles.includes(req.admin.role)) {
+    return sendError(res, 'Access denied: insufficient role', 403);
   }
   next();
 };
 
-// ── Multer Upload Helpers ─────────────────────────────────────────────────────
-const makeFilter = (exts) => (req, file, cb) => {
-  const ext = path.extname(file.originalname).toLowerCase();
-  exts.includes(ext) ? cb(null, true) : cb(new AppError(`File type ${ext} not allowed`, 400), false);
+// ── Require specific permission ───────────────────────────────────────────────
+const requirePermission = (permission) => (req, res, next) => {
+  if (!req.admin) return sendError(res, 'Authentication required', 401);
+  // Super admin always has all permissions
+  if (req.admin.role === ROLES.SUPER_ADMIN) return next();
+  if (!req.admin.permissions.includes(permission)) {
+    return sendError(res, `Access denied: requires ${permission} permission`, 403);
+  }
+  next();
 };
 
-const diskStorage = (dest) => multer.diskStorage({
-  destination: (req, file, cb) => {
-    const fs = require('fs');
-    fs.mkdirSync(dest, { recursive: true });
-    cb(null, dest);
-  },
-  filename: (req, file, cb) => cb(null, `${uuid()}${path.extname(file.originalname).toLowerCase()}`),
-});
+// ── City scope middleware (for city_manager) ──────────────────────────────────
+const applyCityScope = (req, _res, next) => {
+  if (req.admin && req.admin.role === ROLES.CITY_MANAGER && req.admin.assignedCities.length > 0) {
+    req.cityFilter = { city: { $in: req.admin.assignedCities } };
+  } else {
+    req.cityFilter = {};
+  }
+  next();
+};
 
-const MAX = () => (parseInt(process.env.MAX_FILE_SIZE_MB) || 5) * 1024 * 1024;
+// ── Audit log helper ──────────────────────────────────────────────────────────
+const auditLog = (action, resource) => async (req, _res, next) => {
+  try {
+    if (req.admin) {
+      await AuditLog.create({
+        admin: req.admin._id,
+        adminName: req.admin.name,
+        action,
+        resource,
+        resourceId: req.params.id || null,
+        details: req.body,
+        ip: req.ip,
+      });
+    }
+  } catch (err) {
+    // Don't fail the request if audit logging fails
+    console.error('Audit log error:', err.message);
+  }
+  next();
+};
 
-const uploadImages    = multer({ storage: diskStorage('./uploads/products'), limits: { fileSize: MAX() }, fileFilter: makeFilter(['.jpg','.jpeg','.png','.webp']) });
-const uploadParts     = multer({ storage: diskStorage('./uploads/parts'),    limits: { fileSize: MAX() }, fileFilter: makeFilter(['.jpg','.jpeg','.png','.webp']) });
-const uploadDocuments = multer({ storage: diskStorage('./uploads/docs'),     limits: { fileSize: MAX() }, fileFilter: makeFilter(['.jpg','.jpeg','.png','.pdf']) });
-const uploadAvatar    = multer({ storage: diskStorage('./uploads/avatars'),  limits: { fileSize: 2 * 1024 * 1024 }, fileFilter: makeFilter(['.jpg','.jpeg','.png']) });
+// ── File Upload (multer) ──────────────────────────────────────────────────────
+const createUploader = (subDir, allowedTypes = /jpeg|jpg|png|pdf/) => {
+  const uploadPath = path.join(__dirname, '..', '..', 'uploads', subDir);
+  if (!fs.existsSync(uploadPath)) {
+    fs.mkdirSync(uploadPath, { recursive: true });
+  }
 
-// ── Global Error Handler ──────────────────────────────────────────────────────
-const errorHandler = (err, req, res, next) => {
-  let statusCode = err.statusCode || 500;
-  let message    = err.message    || 'Internal Server Error';
+  const storage = multer.diskStorage({
+    destination: (_req, _file, cb) => cb(null, uploadPath),
+    filename: (_req, file, cb) => {
+      const uniqueSuffix = `${Date.now()}-${Math.round(Math.random() * 1e9)}`;
+      cb(null, `${uniqueSuffix}${path.extname(file.originalname)}`);
+    },
+  });
 
-  if (err.name === 'CastError')       { statusCode = 400; message = `Invalid ${err.path}: ${err.value}`; }
-  if (err.code  === 11000)            { statusCode = 409; const f = Object.keys(err.keyValue || {})[0]; message = `${f} '${err.keyValue?.[f]}' already exists.`; }
-  if (err.name === 'ValidationError') { statusCode = 400; message = Object.values(err.errors).map(e => e.message).join('. '); }
-  if (err.name === 'JsonWebTokenError')  { statusCode = 401; message = 'Invalid token.'; }
-  if (err.name === 'TokenExpiredError')  { statusCode = 401; message = 'Token expired.'; }
-  if (err.code  === 'LIMIT_FILE_SIZE')   { statusCode = 413; message = `File too large. Max ${process.env.MAX_FILE_SIZE_MB || 5}MB`; }
+  const fileFilter = (_req, file, cb) => {
+    if (allowedTypes.test(path.extname(file.originalname).toLowerCase())) {
+      cb(null, true);
+    } else {
+      cb(new Error(`File type not allowed. Allowed: ${allowedTypes}`), false);
+    }
+  };
 
-  const isDev = process.env.NODE_ENV === 'development';
-  res.status(statusCode).json({
-    success: false, message,
-    ...(isDev && { stack: err.stack }),
-    timestamp: new Date().toISOString(),
+  const maxSize = (parseInt(process.env.MAX_FILE_SIZE_MB, 10) || 5) * 1024 * 1024;
+
+  return multer({ storage, fileFilter, limits: { fileSize: maxSize } });
+};
+
+const uploadAvatar = createUploader('avatars', /jpeg|jpg|png|webp/);
+const uploadDocument = createUploader('documents', /jpeg|jpg|png|pdf/);
+const uploadProductImage = createUploader('products', /jpeg|jpg|png|webp/);
+const uploadServiceImage = createUploader('services', /jpeg|jpg|png|webp/);
+
+// ── 404 Handler ───────────────────────────────────────────────────────────────
+const notFound = (req, res) => {
+  res.status(404).json({
+    success: false,
+    message: `Route not found: ${req.method} ${req.originalUrl}`,
   });
 };
 
-// ── 404 Handler ───────────────────────────────────────────────────────────────
-const notFound = (req, res, next) =>
-  next(new AppError(`Not found: ${req.method} ${req.originalUrl}`, 404));
+// ── Global Error Handler ──────────────────────────────────────────────────────
+const errorHandler = (err, req, res, _next) => {
+  console.error(`[ERROR] ${req.method} ${req.originalUrl}:`, err);
+
+  // Mongoose validation error
+  if (err.name === 'ValidationError') {
+    const errors = Object.values(err.errors).map((e) => e.message);
+    return res.status(400).json({ success: false, message: 'Validation error', errors });
+  }
+  // Mongoose duplicate key
+  if (err.code === 11000) {
+    const field = Object.keys(err.keyValue || {})[0] || 'field';
+    return res.status(400).json({
+      success: false,
+      message: `${field} already exists`,
+    });
+  }
+  // Multer file size error
+  if (err.code === 'LIMIT_FILE_SIZE') {
+    return res.status(400).json({
+      success: false,
+      message: `File too large. Max size: ${process.env.MAX_FILE_SIZE_MB || 5}MB`,
+    });
+  }
+  // JWT errors
+  if (err.name === 'JsonWebTokenError' || err.name === 'TokenExpiredError') {
+    return res.status(401).json({ success: false, message: err.message });
+  }
+  // CORS
+  if (err.message && err.message.startsWith('CORS')) {
+    return res.status(403).json({ success: false, message: err.message });
+  }
+
+  const statusCode = err.statusCode || err.status || 500;
+  res.status(statusCode).json({
+    success: false,
+    message: err.message || 'Internal server error',
+    ...(process.env.NODE_ENV === 'development' && { stack: err.stack }),
+  });
+};
 
 module.exports = {
-  adminAuth, customerAuth, partnerAuth,
-  authorize, requireRole, superAdminOnly, cityScope,
-  auditLog, optionalAuth, validateRequest,
-  uploadImages, uploadParts, uploadDocuments, uploadAvatar,
-  errorHandler, notFound,
+  authRateLimiter,
+  generalRateLimiter,
+  requireCustomer,
+  requirePartner,
+  requireAdmin,
+  requireRole,
+  requirePermission,
+  applyCityScope,
+  auditLog,
+  uploadAvatar,
+  uploadDocument,
+  uploadProductImage,
+  uploadServiceImage,
+  notFound,
+  errorHandler,
 };

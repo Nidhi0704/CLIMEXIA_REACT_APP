@@ -1,101 +1,103 @@
+'use strict';
 require('dotenv').config();
+require('express-async-errors'); // Must be first — patches all async route errors
 
-const express       = require('express');
-const helmet        = require('helmet');
-const cors          = require('cors');
-const compression   = require('compression');
-const cookieParser  = require('cookie-parser');
-const mongoSanitize = require('express-mongo-sanitize');
-const rateLimit     = require('express-rate-limit');
-const morgan        = require('morgan');
-const path          = require('path');
+const express = require('express');
+const cors = require('cors');
+const helmet = require('helmet');
+const morgan = require('morgan');
+const path = require('path');
+const fs = require('fs');
+const mongoSanitize = require('mongo-sanitize');
 
-const connectDB                  = require('./config/db');
-const routes                     = require('./routes/index');
+const connectDB = require('./config/db');
+const routes = require('./routes/index');
 const { errorHandler, notFound } = require('./middleware/index');
 
-const app  = express();
+const app = express();
 const PORT = process.env.PORT || 5000;
 
-// ── Connect Database ──────────────────────────────────────────────────────────
+// ── Connect to MongoDB ──────────────────────────────────────────────────────
 connectDB();
 
-// ── Security Headers ──────────────────────────────────────────────────────────
-app.use(helmet({ crossOriginResourcePolicy: { policy: 'cross-origin' } }));
-
-// ── CORS ──────────────────────────────────────────────────────────────────────
-const allowedOrigins = [
-  process.env.FRONTEND_URL    || 'https://climexia-saurabh.netlify.app',
-  process.env.ADMIN_PANEL_URL || 'http://localhost:3001',
-  'http://localhost:3000',
-  'http://localhost:5173',
+// ── Ensure upload directories exist ────────────────────────────────────────
+const uploadDirs = [
+  'uploads',
+  'uploads/avatars',
+  'uploads/documents',
+  'uploads/products',
+  'uploads/parts',
+  'uploads/services',
 ];
-app.use(cors({
-  origin: (origin, cb) => {
-    if (!origin || allowedOrigins.includes(origin)) return cb(null, true);
-    cb(new Error(`CORS blocked: ${origin}`));
-  },
-  credentials: true,
-  methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
-  allowedHeaders: ['Content-Type', 'Authorization'],
-}));
-app.options('*', cors());
+uploadDirs.forEach((dir) => {
+  const fullPath = path.join(__dirname, '..', dir);
+  if (!fs.existsSync(fullPath)) {
+    fs.mkdirSync(fullPath, { recursive: true });
+  }
+});
 
-// ── Global Rate Limiter ───────────────────────────────────────────────────────
-app.use('/api', rateLimit({
-  windowMs: parseInt(process.env.RATE_LIMIT_WINDOW_MS) || 15 * 60 * 1000,
-  max:      parseInt(process.env.RATE_LIMIT_MAX)        || 100,
-  standardHeaders: true,
-  legacyHeaders:   false,
-  message: { success: false, message: 'Too many requests. Please slow down.' },
-}));
+// ── Security & Logging ──────────────────────────────────────────────────────
+app.use(helmet());
+if (process.env.NODE_ENV === 'development') {
+  app.use(morgan('dev'));
+}
 
-// ── Body Parsers ──────────────────────────────────────────────────────────────
-app.use(compression());
-app.use(express.json({ limit: '2mb' }));
-app.use(express.urlencoded({ extended: true, limit: '2mb' }));
-app.use(cookieParser());
-app.use(mongoSanitize());
+// ── CORS ────────────────────────────────────────────────────────────────────
+const allowedOrigins = [
+  process.env.FRONTEND_URL || 'http://localhost:3000',
+  process.env.ADMIN_PANEL_URL || 'http://localhost:3001',
+];
+app.use(
+  cors({
+    origin: (origin, callback) => {
+      // Allow requests with no origin (mobile apps, Postman, curl)
+      if (!origin) return callback(null, true);
+      if (allowedOrigins.includes(origin)) return callback(null, true);
+      callback(new Error(`CORS: Origin ${origin} not allowed`));
+    },
+    credentials: true, // Required for cookies (refresh token)
+    methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
+    allowedHeaders: ['Content-Type', 'Authorization'],
+  })
+);
 
-// ── Request Logging ───────────────────────────────────────────────────────────
-app.use(process.env.NODE_ENV === 'development' ? morgan('dev') : morgan('combined'));
+// ── Body Parsing ─────────────────────────────────────────────────────────────
+app.use(express.json({ limit: '10mb' }));
+app.use(express.urlencoded({ extended: true, limit: '10mb' }));
 
-// ── Static Uploads ────────────────────────────────────────────────────────────
-app.use('/uploads', express.static(path.join(__dirname, '../uploads')));
+// ── Mongo Sanitise (fix: must be applied per-request, not as middleware) ────
+app.use((req, _res, next) => {
+  if (req.body) req.body = mongoSanitize(req.body);
+  if (req.query) req.query = mongoSanitize(req.query);
+  if (req.params) req.params = mongoSanitize(req.params);
+  next();
+});
+
+// ── Static Files (uploaded content) ─────────────────────────────────────────
+app.use('/uploads', express.static(path.join(__dirname, '..', 'uploads')));
+
+// ── Health Check ─────────────────────────────────────────────────────────────
+app.get('/api/health', (_req, res) => {
+  res.json({
+    success: true,
+    message: 'Climexia API is running',
+    timestamp: new Date().toISOString(),
+    environment: process.env.NODE_ENV,
+  });
+});
 
 // ── API Routes ────────────────────────────────────────────────────────────────
 app.use('/api', routes);
 
-// ── Root Health Check ─────────────────────────────────────────────────────────
-app.get('/', (req, res) => {
-  res.json({
-    service:  'Climexia HVAC Platform API',
-    version:  '2.0.0',
-    status:   'running',
-    docs:     '/api/health',
-    frontend: 'https://climexia-saurabh.netlify.app',
-  });
-});
-
-// ── Error Handlers ────────────────────────────────────────────────────────────
+// ── 404 & Error Handlers ──────────────────────────────────────────────────────
 app.use(notFound);
 app.use(errorHandler);
 
 // ── Start Server ──────────────────────────────────────────────────────────────
-const server = app.listen(PORT, () => {
-  console.log(`\x1b[36m
-╔══════════════════════════════════════════════════╗
-║   🌡️  CLIMEXIA API v2.0.0 — RUNNING               ║
-╠══════════════════════════════════════════════════╣
-║  Port : ${String(PORT).padEnd(41)}║
-║  Env  : ${(process.env.NODE_ENV || 'development').padEnd(41)}║
-╚══════════════════════════════════════════════════╝\x1b[0m`);
-});
-
-process.on('SIGTERM', () => server.close(() => process.exit(0)));
-process.on('unhandledRejection', (err) => {
-  console.error('\x1b[31m[CRASH] Unhandled Rejection:', err.message, '\x1b[0m');
-  server.close(() => process.exit(1));
+app.listen(PORT, () => {
+  console.log(`\n✅  Climexia backend running on http://localhost:${PORT}`);
+  console.log(`   Environment : ${process.env.NODE_ENV}`);
+  console.log(`   MongoDB URI : ${process.env.MONGO_URI}\n`);
 });
 
 module.exports = app;
